@@ -69,6 +69,7 @@ import {
 } from "../sig/ld.ts";
 import { getVerifiedKeyOwnerEvidence } from "../sig/key-owner-evidence.ts";
 import { doesActorOwnKey } from "../sig/owner.ts";
+import { isVerificationDisabled, type SignaturePolicy } from "../sig/policy.ts";
 import {
   getCanonicalPortableId,
   getPortableDid,
@@ -1786,6 +1787,12 @@ export interface InboxHandlerParameters<TContextData> {
    */
   maxHttpSignatures?: number;
   skipSignatureVerification: boolean;
+  /**
+   * The signature policy that decides which signatures authenticate
+   * incoming activities.
+   * @since 2.5.0
+   */
+  signaturePolicy?: SignaturePolicy;
   inboxChallengePolicy?: InboxChallengePolicy;
   idempotencyStrategy?:
     | IdempotencyStrategy
@@ -1919,11 +1926,27 @@ async function handleInboxInternal<TContextData>(
     signatureTimeWindow,
     maxHttpSignatures,
     skipSignatureVerification,
-    inboxChallengePolicy,
+    signaturePolicy,
     meterProvider,
     tracerProvider,
     portableInbox,
   } = parameters;
+  // Challenging a sender to sign with RFC 9421 makes no sense if RFC 9421
+  // signatures cannot authenticate anything:
+  const inboxChallengePolicy = isVerificationDisabled(
+    signaturePolicy,
+    "httpMessageSignatures",
+  )
+    ? undefined
+    : parameters.inboxChallengePolicy;
+  const ldSignaturesDisabled = isVerificationDisabled(
+    signaturePolicy,
+    "linkedDataSignatures",
+  );
+  const proofsDisabled = isVerificationDisabled(
+    signaturePolicy,
+    "objectIntegrityProofs",
+  );
   const observation = parameters.observation!;
   const signatureObservation = {
     [verificationObservation]: observation.verification,
@@ -2062,7 +2085,14 @@ async function handleInboxInternal<TContextData>(
   let compactedJsonWithoutSig = jsonWithoutSig;
   let ldSigVerified = false;
   let ldSigKey: CryptographicKey | null = null;
-  if (hasLdSignature) {
+  if (hasLdSignature && ldSignaturesDisabled) {
+    // The signature is still detached, but it authenticates nothing:
+    logger.debug(
+      "Linked Data Signatures are disabled by the signature policy; " +
+        "ignoring the signature.",
+      { recipient },
+    );
+  } else if (hasLdSignature) {
     try {
       compactedJson = await compactJsonLd(json, normalizationLoader);
     } catch (error) {
@@ -2108,6 +2138,7 @@ async function handleInboxInternal<TContextData>(
           keyCache,
           meterProvider,
           tracerProvider,
+          signaturePolicy,
         });
         ldSigVerified = ldResult.verified;
         ldSigKey = ldResult.key;
@@ -2219,16 +2250,23 @@ async function handleInboxInternal<TContextData>(
       return false;
     }
   };
-  const verifyProofs = (contextLoader = standardLoader) =>
-    verifyObjectDetailed(Activity, jsonWithoutSig, {
-      ...signatureObservation,
-      contextLoader,
-      documentLoader: ctx.documentLoader,
-      keyCache,
-      meterProvider,
-      tracerProvider,
-      verifyPortableObject: ctx.verifyPortableObject,
-    });
+  const verifyProofs = (
+    contextLoader = standardLoader,
+  ): ReturnType<typeof verifyObjectDetailed<Activity>> =>
+    proofsDisabled
+      ? // Object Integrity Proofs cannot authenticate the activity, so they
+        // are not verified at all:
+        Promise.resolve({ status: "invalid" })
+      : verifyObjectDetailed(Activity, jsonWithoutSig, {
+          ...signatureObservation,
+          contextLoader,
+          documentLoader: ctx.documentLoader,
+          keyCache,
+          meterProvider,
+          tracerProvider,
+          verifyPortableObject: ctx.verifyPortableObject,
+          signaturePolicy,
+        });
   if (ldSigVerified) {
     logger.debug("Linked Data Signatures are verified.", { recipient, json });
     try {
@@ -2298,6 +2336,7 @@ async function handleInboxInternal<TContextData>(
       // made by its DID does:
       try {
         proofVerified =
+          !proofsDisabled &&
           (await verifyObject(Activity, jsonWithoutSig, {
             ...signatureObservation,
             contextLoader: standardLoader,
@@ -2305,6 +2344,7 @@ async function handleInboxInternal<TContextData>(
             keyCache,
             meterProvider,
             tracerProvider,
+            signaturePolicy,
           })) != null;
       } catch (error) {
         if (!isPermanentActivityParseError(error)) throw error;
@@ -2431,6 +2471,7 @@ async function handleInboxInternal<TContextData>(
         keyCache,
         meterProvider,
         tracerProvider,
+        signaturePolicy,
       });
       if (verification.verified === false) {
         if (deferredLdSignatureError != null) throw deferredLdSignatureError;
@@ -2510,6 +2551,10 @@ async function handleInboxInternal<TContextData>(
             "keyId" in reason ? (reason.keyId?.href ?? "") : "",
           "http_signatures.failure_reason": reason.type,
         };
+        if (reason.type === "policy-rejected") {
+          eventAttributes["http_signatures.policy_violation"] =
+            reason.violation;
+        }
         if (reason.type === "keyFetchError") {
           if ("status" in reason.result) {
             eventAttributes["http_signatures.key_fetch_status"] =
@@ -2693,6 +2738,7 @@ async function handleInboxInternal<TContextData>(
             keyCache,
             meterProvider,
             tracerProvider,
+            signaturePolicy,
           },
         );
         if (rejection != null) {
@@ -2881,6 +2927,7 @@ async function handleInboxInternal<TContextData>(
               keyCache,
               meterProvider,
               tracerProvider,
+              signaturePolicy,
             },
           );
           if (result.status === "unsupported") {
@@ -3131,6 +3178,7 @@ async function handleInboxInternal<TContextData>(
                     keyCache,
                     meterProvider,
                     tracerProvider,
+                    signaturePolicy,
                   },
                 );
                 return verification.verified ? verification.key : null;
